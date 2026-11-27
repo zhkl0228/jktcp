@@ -296,6 +296,7 @@ mod tests {
     const SERVER_PORT: u16 = 5555;
 
     #[tokio::test]
+    #[ignore = "needs root to create a TUN device, and waits for Enter to attach Wireshark: sudo cargo test local_tcp -- --ignored --nocapture"]
     async fn local_tcp() {
         let our_ip = Ipv6Addr::from_str("fd12:3456:789a::1").unwrap();
         let their_ip = Ipv6Addr::from_str("fd12:3456:789a::2").unwrap();
@@ -379,6 +380,7 @@ mod tests {
     const SPEED_PORT: u16 = 5556;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs root to create a TUN device: sudo cargo test handle_speed -- --ignored --nocapture"]
     async fn handle_speed() {
         const TOTAL_BYTES: usize = 16 << 20; // 16 MiB
         const CHUNK_SIZE: usize = 4096;
