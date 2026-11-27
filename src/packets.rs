@@ -644,21 +644,13 @@ impl TcpPacket {
             sum += packet.len() as u32;
         }
 
-        // Create a copy of the packet with checksum field zeroed out
-        let mut packet_copy = packet.to_vec();
-        if packet_copy.len() >= 18 {
-            packet_copy[16] = 0;
-            packet_copy[17] = 0;
-        }
-
-        // Sum all 16-bit words in the packet
-        for chunk in packet_copy.chunks(2) {
-            let word = if chunk.len() == 2 {
-                u16::from_be_bytes([chunk[0], chunk[1]])
-            } else {
-                u16::from_be_bytes([chunk[0], 0]) // Padding for odd-length packets
-            };
-            sum += word as u32;
+        // The segment's words, its checksum field (bytes 16 and 17) counted as zero: the
+        // parts before and after it, which starts at an even offset, keep word alignment
+        let mut sum = sum as u64;
+        if packet.len() >= 18 {
+            sum += word_sum(&packet[..16]) + word_sum(&packet[18..]);
+        } else {
+            sum += word_sum(packet);
         }
 
         // Fold sum to 16 bits
@@ -918,5 +910,92 @@ mod tests {
 
         let t1 = TcpPacket::parse(&b1);
         println!("{t1:#?}");
+    }
+}
+
+/// The one's complement sum of `data`'s big-endian 16-bit words (a last odd byte padded with
+/// a zero byte), not yet folded to 16 bits. Eight bytes are added at a time as two 32-bit
+/// halves: as 2^16 is 1 modulo 2^16 - 1, that sum folds to the same 16 bits as one of the
+/// 16-bit words, and a u64 keeps the carries of any packet.
+fn word_sum(data: &[u8]) -> u64 {
+    let mut sum = 0u64;
+    let (eights, rest) = data.as_chunks::<8>();
+    for eight in eights {
+        let value = u64::from_be_bytes(*eight);
+        sum += (value >> 32) + (value & 0xFFFF_FFFF);
+    }
+    let (pairs, rest) = rest.as_chunks::<2>();
+    for pair in pairs {
+        sum += u16::from_be_bytes(*pair) as u64;
+    }
+    if let [last] = rest {
+        sum += (*last as u64) << 8;
+    }
+    sum
+}
+
+#[cfg(test)]
+mod word_sum_tests {
+    use super::*;
+
+    /// The checksum as RFC 1071 adds it: 16-bit words, folded as it goes
+    fn reference_checksum(packet: &[u8], source: &[u8], destination: &[u8], is_ipv6: bool) -> u16 {
+        let mut words: Vec<u16> = Vec::new();
+        for pair in source.chunks(2).chain(destination.chunks(2)) {
+            words.push(u16::from_be_bytes([pair[0], pair[1]]));
+        }
+        if is_ipv6 {
+            let length = packet.len() as u32;
+            words.push((length >> 16) as u16);
+            words.push(length as u16);
+            words.push(6);
+        } else {
+            words.push(6);
+            words.push(packet.len() as u16);
+        }
+        let mut zeroed = packet.to_vec();
+        if zeroed.len() >= 18 {
+            zeroed[16] = 0;
+            zeroed[17] = 0;
+        }
+        for chunk in zeroed.chunks(2) {
+            words.push(u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]));
+        }
+        let mut sum = 0u32;
+        for word in words {
+            sum += word as u32;
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[test]
+    fn word_sum_checksum_matches_reference() {
+        // xorshift, for repeatable pseudo-random packets
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for length in (0..80).chain([1499, 1500, 16_000, 16_001, 65_535]) {
+            for is_ipv6 in [false, true] {
+                let packet: Vec<u8> = (0..length).map(|_| next() as u8).collect();
+                let address_length = if is_ipv6 { 16 } else { 4 };
+                let source: Vec<u8> = (0..address_length).map(|_| next() as u8).collect();
+                let destination: Vec<u8> = (0..address_length).map(|_| next() as u8).collect();
+                assert_eq!(
+                    TcpPacket::calculate_checksum(&packet, &source, &destination, is_ipv6),
+                    reference_checksum(&packet, &source, &destination, is_ipv6),
+                    "length {length}, ipv6 {is_ipv6}"
+                );
+            }
+        }
+        let all_ones = vec![0xFFu8; 16_000];
+        assert_eq!(
+            TcpPacket::calculate_checksum(&all_ones, &[0xFF; 4], &[0xFF; 4], false),
+            reference_checksum(&all_ones, &[0xFF; 4], &[0xFF; 4], false)
+        );
     }
 }
