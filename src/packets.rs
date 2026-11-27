@@ -171,13 +171,30 @@ impl Ipv4Packet {
         ttl: u8,
         payload: &[u8],
     ) -> Vec<u8> {
+        let mut packet = vec![0; Self::HEADER_LEN + payload.len()];
+        packet[Self::HEADER_LEN..].copy_from_slice(payload);
+        Self::write_header(&mut packet, source, destination, protocol, ttl);
+        packet
+    }
+
+    /// Length of the header [`Self::write_header`] writes
+    pub(crate) const HEADER_LEN: usize = 20;
+
+    /// Writes the header of `packet`, whose payload already follows its first
+    /// [`Self::HEADER_LEN`] bytes
+    pub(crate) fn write_header(
+        packet: &mut [u8],
+        source: Ipv4Addr,
+        destination: Ipv4Addr,
+        protocol: ProtocolNumber,
+        ttl: u8,
+    ) {
         let ihl: u8 = 5;
-        let total_length = (ihl as usize * 4 + payload.len()) as u16;
+        let total_length = packet.len() as u16;
         let identification: u16 = 0;
         let flags_fragment: u16 = 0;
         let header_checksum: u16 = 0;
 
-        let mut packet = vec![0; total_length as usize];
         packet[0] = (4 << 4) | (ihl & 0x0F);
         packet[1] = 0;
         packet[2..4].copy_from_slice(&total_length.to_be_bytes());
@@ -188,10 +205,8 @@ impl Ipv4Packet {
         packet[10..12].copy_from_slice(&header_checksum.to_be_bytes());
         packet[12..16].copy_from_slice(&source.octets());
         packet[16..20].copy_from_slice(&destination.octets());
-        packet[20..].copy_from_slice(payload);
 
-        Self::apply_checksum(&mut packet);
-        packet
+        Self::apply_checksum(packet);
     }
 
     fn apply_checksum(packet: &mut [u8]) {
@@ -379,32 +394,40 @@ impl Ipv6Packet {
         hop_limit: u8,
         payload: &[u8],
     ) -> Vec<u8> {
-        let mut packet = Vec::with_capacity(40 + payload.len());
+        let mut packet = vec![0; Self::HEADER_LEN + payload.len()];
+        packet[Self::HEADER_LEN..].copy_from_slice(payload);
+        Self::write_header(&mut packet, source, destination, next_header, hop_limit);
+        packet
+    }
 
-        // Version (6) and Traffic Class (0)
-        let version_traffic_class = 6 << 4;
-        packet.push(version_traffic_class);
-        packet.push(0); // The rest of the Traffic Class and the start of the Flow Label
+    /// Length of the header [`Self::write_header`] writes
+    pub(crate) const HEADER_LEN: usize = 40;
 
-        // Flow Label (0)
-        let flow_label = 0u16;
-        packet.extend_from_slice(&flow_label.to_be_bytes()[..]);
+    /// Writes the header of `packet`, whose payload already follows its first
+    /// [`Self::HEADER_LEN`] bytes
+    pub(crate) fn write_header(
+        packet: &mut [u8],
+        source: Ipv6Addr,
+        destination: Ipv6Addr,
+        next_header: ProtocolNumber,
+        hop_limit: u8,
+    ) {
+        let payload_len = (packet.len() - Self::HEADER_LEN) as u16;
+
+        // Version (6), Traffic Class (0) and Flow Label (0)
+        packet[0] = 6 << 4;
+        packet[1..4].fill(0);
 
         // Payload Length (length of the payload only)
-        packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        packet[4..6].copy_from_slice(&payload_len.to_be_bytes());
 
         // Next Header and Hop Limit
-        packet.push(next_header as u8);
-        packet.push(hop_limit);
+        packet[6] = next_header as u8;
+        packet[7] = hop_limit;
 
         // Source and Destination Addresses
-        packet.extend_from_slice(&source.octets());
-        packet.extend_from_slice(&destination.octets());
-
-        // Payload
-        packet.extend_from_slice(payload);
-
-        packet
+        packet[8..24].copy_from_slice(&source.octets());
+        packet[24..40].copy_from_slice(&destination.octets());
     }
 }
 
@@ -553,12 +576,48 @@ impl TcpPacket {
         options: &[u8],
         payload: &[u8],
     ) -> Vec<u8> {
+        let mut packet = Vec::with_capacity(20 + options.len() + 3 + payload.len());
+        Self::append(
+            &mut packet,
+            source_ip,
+            destination_ip,
+            source_port,
+            destination_port,
+            sequence_number,
+            acknowledgment_number,
+            flags,
+            window_size,
+            options,
+            payload,
+        );
+        packet
+    }
+
+    /// Appends the segment [`Self::create`] builds to `buffer`, after whatever it holds
+    /// already: room for the IP header, so that a whole packet is built with one copy
+    /// of the payload
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append(
+        buffer: &mut Vec<u8>,
+        source_ip: IpAddr,
+        destination_ip: IpAddr,
+        source_port: u16,
+        destination_port: u16,
+        sequence_number: u32,
+        acknowledgment_number: u32,
+        flags: TcpFlags,
+        window_size: u16,
+        options: &[u8],
+        payload: &[u8],
+    ) {
         // TCP options must end on a 4-byte boundary; pad with NOPs (kind 1).
         let pad = (4 - options.len() % 4) % 4;
         let opt_total = options.len() + pad;
         debug_assert!(opt_total.is_multiple_of(4));
         let data_offset = 5_u8 + (opt_total / 4) as u8;
-        let mut packet = Vec::with_capacity(20 + opt_total + payload.len());
+        let start = buffer.len();
+        buffer.reserve(20 + opt_total + payload.len());
+        let packet = buffer;
 
         // Source and Destination Ports
         packet.extend_from_slice(&source_port.to_be_bytes());
@@ -583,23 +642,22 @@ impl TcpPacket {
         packet.extend_from_slice(payload);
 
         // Compute checksum with the appropriate pseudo-header
+        let segment = &mut packet[start..];
         let checksum = match (source_ip, destination_ip) {
             (IpAddr::V4(src), IpAddr::V4(dest)) => {
                 let src_bytes = src.octets();
                 let dest_bytes = dest.octets();
-                Self::calculate_checksum(&packet, &src_bytes, &dest_bytes, false)
+                Self::calculate_checksum(segment, &src_bytes, &dest_bytes, false)
             }
             (IpAddr::V6(src), IpAddr::V6(dest)) => {
                 let src_bytes = src.octets();
                 let dest_bytes = dest.octets();
-                Self::calculate_checksum(&packet, &src_bytes, &dest_bytes, true)
+                Self::calculate_checksum(segment, &src_bytes, &dest_bytes, true)
             }
             _ => panic!("Source and destination IP versions must match"),
         };
 
-        packet[16..18].copy_from_slice(&checksum.to_be_bytes());
-
-        packet
+        segment[16..18].copy_from_slice(&checksum.to_be_bytes());
     }
 
     fn calculate_checksum(
@@ -997,5 +1055,100 @@ mod word_sum_tests {
             TcpPacket::calculate_checksum(&all_ones, &[0xFF; 4], &[0xFF; 4], false),
             reference_checksum(&all_ones, &[0xFF; 4], &[0xFF; 4], false)
         );
+    }
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// A packet built in one buffer, as the adapter's data segments are, is the packet
+    /// `TcpPacket::create` and `Ipv*Packet::create` build together
+    fn in_place(source: IpAddr, destination: IpAddr, payload: &[u8]) -> Vec<u8> {
+        let header_len = match source {
+            IpAddr::V4(_) => Ipv4Packet::HEADER_LEN,
+            IpAddr::V6(_) => Ipv6Packet::HEADER_LEN,
+        };
+        let mut packet = vec![0; header_len];
+        let flags = TcpFlags {
+            psh: true,
+            ack: true,
+            ..Default::default()
+        };
+        TcpPacket::append(
+            &mut packet,
+            source,
+            destination,
+            49152,
+            62078,
+            0x1234_5678,
+            0x9abc_def0,
+            flags,
+            u16::MAX - 1,
+            &[],
+            payload,
+        );
+        match (source, destination) {
+            (IpAddr::V4(s), IpAddr::V4(d)) => {
+                Ipv4Packet::write_header(&mut packet, s, d, ProtocolNumber::Tcp, 255)
+            }
+            (IpAddr::V6(s), IpAddr::V6(d)) => {
+                Ipv6Packet::write_header(&mut packet, s, d, ProtocolNumber::Tcp, 255)
+            }
+            _ => unreachable!(),
+        }
+        packet
+    }
+
+    fn separately(source: IpAddr, destination: IpAddr, payload: &[u8]) -> Vec<u8> {
+        let flags = TcpFlags {
+            psh: true,
+            ack: true,
+            ..Default::default()
+        };
+        let tcp = TcpPacket::create(
+            source,
+            destination,
+            49152,
+            62078,
+            0x1234_5678,
+            0x9abc_def0,
+            flags,
+            u16::MAX - 1,
+            &[],
+            payload,
+        );
+        match (source, destination) {
+            (IpAddr::V4(s), IpAddr::V4(d)) => {
+                Ipv4Packet::create(s, d, ProtocolNumber::Tcp, 255, &tcp)
+            }
+            (IpAddr::V6(s), IpAddr::V6(d)) => {
+                Ipv6Packet::create(s, d, ProtocolNumber::Tcp, 255, &tcp)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn in_place_packet_matches_separately_built() {
+        let v4 = (
+            IpAddr::V4(Ipv4Addr::new(10, 7, 0, 0)),
+            IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1)),
+        );
+        let v6 = (
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)),
+        );
+        for (source, destination) in [v4, v6] {
+            for len in [0usize, 1, 17, 1440, 15940, 15941] {
+                let payload: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+                assert_eq!(
+                    in_place(source, destination, &payload),
+                    separately(source, destination, &payload),
+                    "{source} -> {destination}, {len} bytes"
+                );
+            }
+        }
     }
 }

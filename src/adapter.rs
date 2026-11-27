@@ -48,7 +48,7 @@ const OUR_WSCALE: u8 = 8;
 
 /// Default cap on bytes in flight per connection, in bytes. Overridden via
 /// [`Adapter::set_send_window`].
-const DEFAULT_SEND_WINDOW: usize = 1 << 20; // 1 MiB
+const DEFAULT_SEND_WINDOW: usize = 8 << 20; // 8 MiB
 
 // ---------------------------------------------------------------------------
 // Unacknowledged segment tracking
@@ -117,6 +117,21 @@ impl ConnectionState {
             peer_window: 0,
             peer_wscale: None,
         }
+    }
+}
+
+/// `front` followed by `back` in a new `Arc`, copied once: the two runs of a
+/// `VecDeque`'s contents go straight into the segment's storage
+fn arc_from_parts(front: &[u8], back: &[u8]) -> Arc<[u8]> {
+    let mut data = Arc::<[u8]>::new_uninit_slice(front.len() + back.len());
+    let slots = Arc::get_mut(&mut data).expect("a new Arc has no other owner");
+    // SAFETY: MaybeUninit<u8> has the layout of u8, the two copies write every slot, and
+    // the source slices cannot overlap memory that was only just allocated
+    unsafe {
+        let dst = slots.as_mut_ptr().cast::<u8>();
+        std::ptr::copy_nonoverlapping(front.as_ptr(), dst, front.len());
+        std::ptr::copy_nonoverlapping(back.as_ptr(), dst.add(front.len()), back.len());
+        data.assume_init()
     }
 }
 
@@ -334,7 +349,7 @@ impl Adapter {
     ) -> Result<(), std::io::Error> {
         match self.states.get_mut(&host_port) {
             Some(s) => {
-                s.write_buffer.extend(payload.iter().copied());
+                s.write_buffer.extend(payload);
                 Ok(())
             }
             None => Err(std::io::Error::new(
@@ -491,16 +506,14 @@ impl Adapter {
                         break;
                     }
                     let cap = self.send_window.min(state.peer_window as usize);
-                    if state.bytes_in_flight >= cap {
+                    let remaining = cap.saturating_sub(state.bytes_in_flight);
+                    if remaining == 0 {
                         break;
                     }
-                    let remaining = cap - state.bytes_in_flight;
                     let n = state.write_buffer.len().min(self.mss).min(remaining);
-                    if n == 0 {
-                        break;
-                    }
-                    let v: Vec<u8> = state.write_buffer.iter().take(n).copied().collect();
-                    Arc::from(v)
+                    let (front, back) = state.write_buffer.as_slices();
+                    let from_front = n.min(front.len());
+                    arc_from_parts(&front[..from_front], &back[..n - from_front])
                 };
 
                 let chunk_len = chunk.len();
@@ -911,9 +924,7 @@ impl Adapter {
         }
         trace!("psh {} bytes on hp={host_port}", data.len());
         let seq = state.seq;
-        let tcp = TcpPacket::create(
-            self.host_ip,
-            self.peer_ip,
+        let ip = self.ip_tcp_packet(
             state.host_port,
             state.peer_port,
             seq,
@@ -923,11 +934,8 @@ impl Adapter {
                 ack: true,
                 ..Default::default()
             },
-            u16::MAX - 1,
-            &[],
             &data,
         );
-        let ip = self.ip_wrap(&tcp);
         let _ = state;
 
         // Record the segment before the await: the packet is queued either way, so
@@ -1039,6 +1047,47 @@ impl Adapter {
             crate::log_packet(file, packet);
         }
         Ok(())
+    }
+
+    /// A TCP segment in its IP packet, built in one buffer: its payload is copied once
+    fn ip_tcp_packet(
+        &self,
+        host_port: u16,
+        peer_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: TcpFlags,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let header_len = match self.host_ip {
+            IpAddr::V4(_) => Ipv4Packet::HEADER_LEN,
+            IpAddr::V6(_) => Ipv6Packet::HEADER_LEN,
+        };
+        let mut packet = Vec::with_capacity(header_len + 20 + payload.len());
+        packet.resize(header_len, 0);
+        TcpPacket::append(
+            &mut packet,
+            self.host_ip,
+            self.peer_ip,
+            host_port,
+            peer_port,
+            seq,
+            ack,
+            flags,
+            u16::MAX - 1,
+            &[],
+            payload,
+        );
+        match (self.host_ip, self.peer_ip) {
+            (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                Ipv4Packet::write_header(&mut packet, src, dst, ProtocolNumber::Tcp, 255)
+            }
+            (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                Ipv6Packet::write_header(&mut packet, src, dst, ProtocolNumber::Tcp, 255)
+            }
+            _ => panic!("host_ip and peer_ip must be the same IP version"),
+        }
+        packet
     }
 
     fn ip_wrap(&self, packet: &[u8]) -> Vec<u8> {
@@ -1394,6 +1443,82 @@ mod tests {
             total += pkt.payload.len();
         }
         assert_eq!(total, 35, "all 35 bytes should be on the wire pre-ACK");
+    }
+
+    /// The two runs of a `VecDeque` land in the segment in order
+    #[test]
+    fn arc_from_parts_joins_both_runs() {
+        assert_eq!(&*arc_from_parts(b"abc", b"de"), b"abcde");
+        assert_eq!(&*arc_from_parts(b"", b"de"), b"de");
+        assert_eq!(&*arc_from_parts(b"abc", b""), b"abc");
+        assert_eq!(&*arc_from_parts(b"", b""), b"");
+    }
+
+    /// A bulk transfer through the sliding window arrives whole and in order. The
+    /// sender queues in small pieces while segments go out and ACKs come back, so the
+    /// write buffer wraps around and segments are cut from both of its runs; the peer
+    /// acknowledges every segment it gets.
+    #[tokio::test]
+    async fn bulk_transfer_arrives_whole_and_in_order() {
+        const TOTAL: usize = 4 << 20;
+        const PIECE: usize = 8 << 10;
+
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 20);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(
+            Box::new(TestTransport(adapter_end)),
+            IpAddr::V6(HOST_IP),
+            IpAddr::V6(PEER_IP),
+        );
+        adapter.set_mss(16000 - 60);
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+        let data: Vec<u8> = (0..TOTAL).map(|i| (i * 31 + i / 4099) as u8).collect();
+
+        let sender = async {
+            let mut queued = 0;
+            while queued < TOTAL || adapter.has_pending_work() {
+                if queued < TOTAL {
+                    adapter
+                        .queue_send(&data[queued..queued + PIECE], hp)
+                        .unwrap();
+                    queued += PIECE;
+                }
+                adapter.write_buffer_flush().await.unwrap();
+                if adapter.has_pending_work() {
+                    adapter.process_tcp_packet().await.unwrap();
+                }
+            }
+        };
+        let peer = async {
+            let mut received = Vec::with_capacity(TOTAL);
+            let mut expected_seq = None;
+            while received.len() < TOTAL {
+                let pkt = read_pkt(&mut test_rx).await;
+                if pkt.payload.is_empty() {
+                    continue;
+                }
+                if let Some(expected) = expected_seq {
+                    assert_eq!(pkt.sequence_number, expected, "segment out of order");
+                }
+                let next = pkt.sequence_number.wrapping_add(pkt.payload.len() as u32);
+                expected_seq = Some(next);
+                received.extend_from_slice(&pkt.payload);
+                let ack = TcpFlags {
+                    ack: true,
+                    ..Default::default()
+                };
+                test_tx
+                    .write_all(&peer_ipv6_pkt(hp, PEER_ISN.wrapping_add(1), next, ack, &[]))
+                    .await
+                    .unwrap();
+            }
+            received
+        };
+        let ((), received) = tokio::join!(sender, peer);
+        assert!(
+            received == data,
+            "the bytes received differ from those sent"
+        );
     }
 
     /// `send_window` caps how much can be in flight; data past the cap waits.
